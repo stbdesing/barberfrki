@@ -14,6 +14,11 @@
 <input type="date" id="dsel" style="margin-bottom:10px"><div class="row" id="dslots"></div><div class="err" id="derr"></div>
 <p class="sub" style="text-align:left;margin:10px 0 0;font-size:13px">⬜ slobodan &nbsp; <span style="color:#c98a84">▭ zatvoren</span> &nbsp; <span style="color:var(--gold)">● zakazan</span></p></div>
 <h2 id="htitle">Radno vrijeme</h2><div class="card"><div id="hours"></div><div class="err" id="herr"></div><button class="main" id="hsave" style="margin-top:12px">Sačuvaj</button></div>
+<h2>Trajanje termina</h2><div class="card"><select id="slen"></select><div class="err" id="slerr"></div></div>
+<div id="owner" hidden>
+<h2>Usluge i cijene</h2><div class="card"><div id="svclist"></div><div class="row" style="margin-top:12px"><input id="sname" placeholder="Nova usluga"><input id="sprice" type="number" min="0" placeholder="Cijena (din)"><button class="chip sm" id="sadd">Dodaj uslugu</button></div><div class="err" id="serr"></div></div>
+<h2>Frizeri</h2><div class="card"><div id="blist"></div><div class="row" style="margin-top:12px"><input id="bname" placeholder="Ime frizera"><input id="bpin" type="password" placeholder="PIN za njega" autocomplete="new-password"><button class="chip sm" id="badd">Dodaj frizera</button></div><div class="err" id="berr"></div></div>
+</div>
 <h2>Slobodni dani</h2><div class="card"><div class="row" style="align-items:center"><input type="date" id="off"><button class="chip sm" id="offadd">Dodaj slobodan dan</button></div><div id="offs" style="margin-top:10px"></div></div>
 <h2>Promjena PIN-a</h2><div class="card"><input id="p0" type="password" placeholder="Trenutni PIN" autocomplete="current-password"><input id="p1" type="password" placeholder="Novi PIN (4 do 20 slova/cifara)" autocomplete="new-password"><input id="p2" type="password" placeholder="Ponovi novi PIN" autocomplete="new-password"><div class="err" id="perr"></div><button class="main" id="psave">Promijeni PIN</button></div>
 </div></div>
@@ -33,7 +38,7 @@ $('lgo').onclick=async()=>{$('lerr').textContent='';if(!who)return $('lerr').tex
  if(!r.ok)return $('lerr').textContent=d.error;token=d.token;sessionStorage.setItem('t',token);load()};
 $('out').onclick=()=>{sessionStorage.removeItem('t');location.reload()};
 async function load(){const {ok,d}=await api('/api/admin/me');if(!ok)return;$('login').hidden=true;$('panel').hidden=false;$('me').textContent=d.name;$('dsel').min=d.today;if(!$('dsel').value)$('dsel').value=d.today;loadDay();
- D=d;renderCal();
+ D=d;renderCal();renderSettings();
  $('hours').innerHTML='';$('htitle').textContent='Radno vrijeme · '+d.name;order.forEach(i=>{const h=d.hours[i];const r=document.createElement('div');r.className='day';
   r.innerHTML=`<b>${names[i]}</b><label><input type="checkbox" ${h?'checked':''} style="width:auto;margin:0"> Radi</label><span class="tm">${tsel(h?h[0]:'09:00')} do ${tsel(h?h[1]:'20:00')}</span>`;r.dataset.i=i;
   const cb=r.querySelector('input'),sync=()=>r.querySelectorAll('select').forEach(s=>s.disabled=!cb.checked);cb.onchange=sync;sync();$('hours').append(r)});
@@ -43,6 +48,19 @@ async function load(){const {ok,d}=await api('/api/admin/me');if(!ok)return;$('l
 
 const pad=n=>String(n).padStart(2,'0'),MN=['Januar','Februar','Mart','April','Maj','Jun','Jul','Avgust','Septembar','Oktobar','Novembar','Decembar'];
 const wdOf=d=>new Date(d+'T12:00:00Z').getUTCDay();
+function renderSettings(){
+ $('slen').innerHTML='';D.slotChoices.forEach(m=>$('slen').add(new Option(m+' minuta',m,false,m===D.slotMin)));
+ $('owner').hidden=!D.isOwner;if(!D.isOwner)return;
+ const btn=(t,fn)=>{const b=document.createElement('button');b.className='chip sm';b.textContent=t;b.onclick=fn;return b};
+ const inp=(v,type)=>{const i=document.createElement('input');i.type=type;i.value=v;return i};
+ $('svclist').innerHTML='';D.services.forEach(s=>{const r=document.createElement('div');r.className='row';const n=inp(s.name,'text'),c=inp(s.price,'number');
+  r.append(n,c,btn('Sačuvaj',()=>change('service',{id:s.id,name:n.value,price:c.value},'serr')),btn('✕',()=>confirm('Obrisati uslugu '+s.name+'?')&&change('service/delete',{id:s.id},'serr')));$('svclist').append(r)});
+ $('blist').innerHTML='';D.barbers.forEach(x=>{const r=document.createElement('div');r.className='bk';const n=document.createElement('span');n.textContent=x.name;r.append(n);
+  if(x.id!=='b1')r.append(btn('Obriši',()=>confirm('Obrisati frizera '+x.name+'?')&&change('barber/delete',{id:x.id},'berr')));$('blist').append(r)})}
+async function change(path,data,errId){$(errId).textContent='';const {ok,d}=await api('/api/admin/'+path,data);if(!ok){$(errId).textContent=d.error;return false}await load();return true}
+$('sadd').onclick=async()=>{if(await change('service',{name:$('sname').value,price:$('sprice').value},'serr')){$('sname').value='';$('sprice').value=''}};
+$('badd').onclick=async()=>{if(await change('barber',{name:$('bname').value,pin:$('bpin').value},'berr')){$('bname').value='';$('bpin').value=''}};
+$('slen').onchange=()=>change('slotlen',{minutes:+$('slen').value},'slerr');
 function bookingRow(b){const r=document.createElement('div');r.className='bk';r.style.alignItems='flex-start';
   const n=intl(b.phone),msg=`Zdravo ${b.name}, vaš termin u Biser Cuts je potvrđen: ${fmtDate(b.date)} u ${b.time}${b.service?' ('+b.service+')':''}. Adresa: Slavka Miljkovića 90b. Vidimo se!`;
   r.innerHTML=`<div><b></b><br><small></small><div class="cts"></div></div>`;
@@ -78,12 +96,14 @@ function renderCal(){
 function renderDay(list){const L=$('dlist');L.innerHTML='';const h=D.hours[wdOf(selDate)];
  $('dtitle').textContent=fmtDate(selDate)+(list.length?' · '+list.length+' '+(list.length===1?'termin':'termina'):'');
  if(selDate<D.today){L.innerHTML='<span class="empty">Prošao dan.</span>';return}
- if(D.daysOff.includes(selDate)||!h){L.innerHTML='<span class="empty">Slobodan dan, ne radi se.</span>';return}
- const bt={};list.forEach(b=>bt[b.time]=b);
- const tm=t=>+t.slice(0,2)*60+ +t.slice(3);
- for(let t=tm(h[0]);t+30<=tm(h[1]);t+=30){const ts=pad(Math.floor(t/60))+':'+pad(t%60);
-  if(bt[ts])L.append(bookingRow(bt[ts]));
-  else{const r=document.createElement('div');r.className='bk free';r.innerHTML='<span></span><small>slobodno</small>';r.firstChild.textContent=ts;L.append(r)}}}
+ const closed=D.daysOff.includes(selDate)||!h;
+ if(closed){const w=document.createElement('p');w.className='empty';w.textContent='Slobodan dan, ne radi se.'+(list.length?' Ali ima zakazanih termina, obavijestite klijente.':'');L.append(w)}
+ const tm=t=>+t.slice(0,2)*60+ +t.slice(3),len=D.slotMin,rows=list.map(b=>({t:b.time,b}));
+ if(!closed)for(let t=tm(h[0]);t+len<=tm(h[1]);t+=len){
+  if(!list.some(b=>t<tm(b.time)+(b.duration||30)&&tm(b.time)<t+len))rows.push({t:pad(Math.floor(t/60))+':'+pad(t%60)})}
+ rows.sort((a,b)=>a.t.localeCompare(b.t)).forEach(x=>{
+  if(x.b)L.append(bookingRow(x.b));
+  else{const r=document.createElement('div');r.className='bk free';r.innerHTML='<span></span><small>slobodno</small>';r.firstChild.textContent=x.t;L.append(r)}})}
 $('cprev').onclick=()=>{const [y,m]=cur.split('-').map(Number),d=new Date(Date.UTC(y,m-2,1));cur=d.getUTCFullYear()+'-'+pad(d.getUTCMonth()+1);renderCal()};
 $('cnext').onclick=()=>{const [y,m]=cur.split('-').map(Number),d=new Date(Date.UTC(y,m,1));cur=d.getUTCFullYear()+'-'+pad(d.getUTCMonth()+1);renderCal()};
 

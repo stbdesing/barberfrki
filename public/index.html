@@ -12,7 +12,7 @@
 <h2>4 · Vrijeme</h2><div class="row" id="slots"><span class="empty">Prvo izaberite datum.</span></div>
 <h2>5 · Vaši podaci</h2>
 <div class="card"><input id="name" placeholder="Ime i prezime" autocomplete="name"><input id="phone" placeholder="Broj telefona" type="tel" autocomplete="tel">
-<div class="err" id="err"></div><button class="main" id="go">Potvrdi termin</button></div>
+<p class="sub" style="text-align:left;font-size:13px;margin:0 0 8px">Ime i telefon koristimo samo za vaš termin. <a href="/privacy" style="color:var(--gold)">Privatnost</a></p><div class="err" id="err"></div><button class="main" id="go">Potvrdi termin</button></div>
 </div>
 <div id="done" class="card" hidden><h2 style="margin-top:0">Termin je zakazan ✔</h2><p id="sum"></p><p><a id="clink" href="#" style="color:var(--gold)">Otkaži ovaj termin</a><br><small class="sub" id="chint"></small></p><button class="link" onclick="location.reload()">Zakaži novi termin</button></div>
 </div>
@@ -24,10 +24,10 @@ const $=id=>document.getElementById(id);let cfg,sel={svc:null,barber:null,date:n
 const fmtDate=d=>{const x=new Date(d+'T12:00:00Z');return ['Ned','Pon','Uto','Sri','Čet','Pet','Sub'][x.getUTCDay()]+', '+x.getUTCDate()+'. '+['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'][x.getUTCMonth()]};
 const price=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g,'.')+' din';
 const mk=(txt,cls,fn)=>{const b=document.createElement('button');b.className=cls;b.textContent=txt;b.onclick=fn;return b};
-async function init(){cfg=await (await fetch('/api/barbers')).json();$('len').textContent=`${cfg.slotMinutes} min`;
+async function init(){cfg=await (await fetch('/api/barbers')).json();$('len').textContent=`${cfg.barbers[0].slotMin} min`;
  cfg.services.forEach(s=>{const b=document.createElement('button');b.className='svc';b.innerHTML='<span></span><b></b>';b.children[0].textContent=s.name;b.children[1].textContent=price(s.price);
   b.onclick=()=>{sel.svc=s;[...$('svcs').children].forEach(c=>c.classList.remove('on'));b.classList.add('on');check()};$('svcs').append(b)});
- cfg.barbers.forEach(b=>$('barbers').append(mk(b.name,'chip',e=>{sel.barber=b;sel.time=null;mark('barbers',e.target);loadSlots()})));
+ cfg.barbers.forEach(b=>$('barbers').append(mk(b.name,'chip',e=>{sel.barber=b;sel.time=null;$('len').textContent=`${b.slotMin} min`;mark('barbers',e.target);loadSlots()})));
  if(cfg.barbers.length===1){$('barbers').firstChild.click()}
  if(!cfg.dates.length)$('dates').innerHTML='<span class="empty">Trenutno nema slobodnih termina.</span>';
  cfg.dates.forEach(s=>$('dates').append(mk(fmtDate(s),'chip sm',e=>{sel.date=s;sel.time=null;mark('dates',e.target);loadSlots()})));

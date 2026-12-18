@@ -2,7 +2,11 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const PORT = process.env.PORT || 3000;
 const TZ = process.env.SHOP_TZ || 'Europe/Belgrade';
-const SLOT_MIN = 30;
+const SLOT_MIN = 30;                       // default appointment length; each barber can change it in admin
+const SLOT_CHOICES = [15, 20, 30, 40, 45, 60, 90];
+const OWNER_ID = 'b1';                     // only this barber can edit services and barbers
+const MAX_PER_PHONE = 2;                   // max upcoming bookings for one phone number
+const MAX_PER_IP_HOUR = 6;                 // max new bookings from one address per hour
 const DATA_DIR = process.env.DATA_DIR || __dirname;           // optional: persistent disk folder
 const DATA = path.join(DATA_DIR, 'data.json');
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN; // free online storage
@@ -93,6 +97,11 @@ function nowInShop() {
   return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
 }
 const toMin = t => +t.slice(0, 2) * 60 + +t.slice(3);
+const slotLen = b => b.slotMin || SLOT_MIN;
+const overlaps = (t1, len1, t2, len2) => toMin(t1) < toMin(t2) + len2 && toMin(t2) < toMin(t1) + len1;
+const phoneKey = p => { const raw = String(p).trim(); let d = raw.replace(/\D/g, ''); if (raw.startsWith('+')) return d; if (d.startsWith('00')) return d.slice(2); return d.startsWith('0') ? '381' + d.slice(1) : d; };
+const ipBookings = new Map(); // ip -> [timestamps]
+const recentByIp = ip => { const l = (ipBookings.get(ip) || []).filter(t => t > Date.now() - 3600e3); ipBookings.set(ip, l); return l; };
 const fromMin = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
 const weekday = d => new Date(d + 'T12:00:00Z').getUTCDay();
 const validDate = d => /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(new Date(d + 'T12:00:00Z'));
@@ -105,17 +114,18 @@ function allSlots(barber, date) {
   const h = barber.hours[weekday(date)];
   if (!h) return [];
   const out = [];
-  for (let m = toMin(h[0]); m + SLOT_MIN <= toMin(h[1]); m += SLOT_MIN) {
+  for (let m = toMin(h[0]); m + slotLen(barber) <= toMin(h[1]); m += slotLen(barber)) {
     const t = fromMin(m);
     if (date === now.date && t <= now.time) continue;
     out.push(t);
   }
   return out;
 }
-const isBlocked = (barber, date, time) => (barber.blocked || []).some(x => x.date === date && x.time === time);
+// overlap checks keep old bookings safe when the barber changes the appointment length
+const isBlocked = (barber, date, time) => (barber.blocked || []).some(x => x.date === date && overlaps(time, slotLen(barber), x.time, x.dur || SLOT_MIN));
+const bookingAt = (barber, date, time) => db.bookings.find(b => b.barberId === barber.id && b.date === date && overlaps(time, slotLen(barber), b.time, b.duration || SLOT_MIN));
 function slotsFor(barber, date) {
-  const taken = new Set(db.bookings.filter(b => b.barberId === barber.id && b.date === date).map(b => b.time));
-  return allSlots(barber, date).filter(t => !taken.has(t) && !isBlocked(barber, date, t));
+  return allSlots(barber, date).filter(t => !bookingAt(barber, date, t) && !isBlocked(barber, date, t));
 }
 
 // next days that still have at least one free slot; full, closed and past days are skipped
@@ -142,8 +152,8 @@ const server = http.createServer(async (req, res) => {
   try {
     // ---- public API ----
     if (p === '/api/barbers' && req.method === 'GET')
-      return send(res, 200, { tz: TZ, today: nowInShop().date, dates: bookableDates(), slotMinutes: SLOT_MIN,
-        services: db.services, barbers: db.barbers.map(b => ({ id: b.id, name: b.name, hours: b.hours })) });
+      return send(res, 200, { tz: TZ, today: nowInShop().date, dates: bookableDates(),
+        services: db.services, barbers: db.barbers.map(b => ({ id: b.id, name: b.name, hours: b.hours, slotMin: slotLen(b) })) });
 
     if (p === '/api/slots' && req.method === 'GET') {
       const b = db.barbers.find(x => x.id === url.searchParams.get('barber'));
@@ -158,9 +168,15 @@ const server = http.createServer(async (req, res) => {
       if (!svc) return send(res, 400, { error: 'Izaberite uslugu.' });
       if (!b || !name || !phone) return send(res, 400, { error: 'Unesite ime i broj telefona.' });
       if (!slotsFor(b, d.date).includes(d.time)) return send(res, 409, { error: 'Termin je upravo zauzet. Izaberite drugi.' });
-      const booking = { id: crypto.randomUUID(), barberId: b.id, date: d.date, time: d.time, name, phone, serviceId: svc.id, service: svc.name, price: svc.price, cancelToken: crypto.randomBytes(16).toString('hex'), createdAt: new Date().toISOString() };
+      const key = phoneKey(phone), ip = clientIp(req), now = nowInShop();
+      if (key.length < 8) return send(res, 400, { error: 'Unesite ispravan broj telefona.' });
+      if (db.bookings.filter(x => phoneKey(x.phone) === key && x.date + x.time > now.date + now.time).length >= MAX_PER_PHONE)
+        return send(res, 429, { error: `Na ovaj broj već imate ${MAX_PER_PHONE} zakazana termina. Otkažite jedan ili pozovite salon.` });
+      if (recentByIp(ip).length >= MAX_PER_IP_HOUR) return send(res, 429, { error: 'Previše rezervacija za kratko vrijeme. Pokušajte kasnije.' });
+      const booking = { duration: slotLen(b), id: crypto.randomUUID(), barberId: b.id, date: d.date, time: d.time, name, phone, serviceId: svc.id, service: svc.name, price: svc.price, cancelToken: crypto.randomBytes(16).toString('hex'), createdAt: new Date().toISOString() };
       db.bookings.push(booking);
       try { await save(); } catch (e) { db.bookings = db.bookings.filter(x => x.id !== booking.id); return send(res, 503, { error: 'Greška pri čuvanju termina. Pokušajte ponovo.' }); }
+      recentByIp(ip).push(Date.now());
       notify(`🆕 Novi termin · ${b.name}\n${niceDate(booking.date)} u ${booking.time}\n${name} · ${phone}\n${svc.name} (${svc.price} din)`);
       return send(res, 200, { ok: true, token: booking.cancelToken, booking: { date: booking.date, time: booking.time, name: booking.name, barber: b.name, service: svc.name, price: svc.price } });
     }
@@ -199,7 +215,37 @@ const server = http.createServer(async (req, res) => {
         const today = nowInShop().date;
         const bookings = db.bookings.filter(b => b.barberId === me.id && b.date >= today)
           .sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time)).map(({ cancelToken, ...rest }) => rest);
-        return send(res, 200, { name: me.name, hours: me.hours, daysOff: me.daysOff.filter(d => d >= today), bookings, today });
+        return send(res, 200, { name: me.name, hours: me.hours, slotMin: slotLen(me), slotChoices: SLOT_CHOICES, isOwner: me.id === OWNER_ID,
+          services: db.services, barbers: db.barbers.map(b => ({ id: b.id, name: b.name })), daysOff: me.daysOff.filter(d => d >= today), bookings, today });
+      }
+      if (p === '/api/admin/slotlen' && req.method === 'POST') {
+        const d = await body(req);
+        if (!SLOT_CHOICES.includes(d.minutes)) return send(res, 400, { error: 'Neispravno trajanje termina.' });
+        me.slotMin = d.minutes; await save(); return send(res, 200, { ok: true });
+      }
+      if (/^\/api\/admin\/(service|barber)(\/delete)?$/.test(p) && req.method === 'POST') {
+        if (me.id !== OWNER_ID) return send(res, 403, { error: 'Ovo može samo vlasnik salona.' });
+        const d = await body(req), name = clean(d.name, 40);
+        if (p === '/api/admin/service') {
+          const price = Number(d.price);
+          if (!name || String(d.price).trim() === '' || !Number.isInteger(price) || price < 0 || price > 1000000) return send(res, 400, { error: 'Unesite naziv i cijenu (cijeli broj).' });
+          if (d.id) {
+            const s = db.services.find(x => x.id === d.id);
+            if (!s) return send(res, 404, { error: 'Usluga nije pronađena.' });
+            s.name = name; s.price = price;
+          } else db.services.push({ id: 's' + crypto.randomBytes(4).toString('hex'), name, price });
+        } else if (p === '/api/admin/service/delete') {
+          if (db.services.length <= 1) return send(res, 400, { error: 'Mora postojati bar jedna usluga.' });
+          db.services = db.services.filter(x => x.id !== d.id);
+        } else if (p === '/api/admin/barber') {
+          if (!name || !PIN_RE.test(String(d.pin))) return send(res, 400, { error: 'Unesite ime i PIN (4 do 20 slova ili cifara).' });
+          db.barbers.push({ id: 'b' + crypto.randomBytes(4).toString('hex'), name, pin: String(d.pin), pinChanged: true, hours: defaultHours(), daysOff: [], blocked: [] });
+        } else {
+          if (d.id === OWNER_ID) return send(res, 400, { error: 'Vlasnik se ne može obrisati.' });
+          if (db.bookings.some(x => x.barberId === d.id && x.date >= nowInShop().date)) return send(res, 409, { error: 'Ovaj frizer ima zakazane termine. Prvo ih otkažite.' });
+          db.barbers = db.barbers.filter(x => x.id !== d.id);
+        }
+        await save(); return send(res, 200, { ok: true });
       }
       if (p === '/api/admin/hours' && req.method === 'POST') {
         const d = await body(req), hours = {};
@@ -235,25 +281,24 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/admin/day' && req.method === 'GET') {
         const date = url.searchParams.get('date');
         if (!validDate(date)) return send(res, 400, { error: 'Neispravan datum' });
-        const booked = Object.fromEntries(db.bookings.filter(b => b.barberId === me.id && b.date === date).map(b => [b.time, b]));
-        const slots = allSlots(me, date).map(t => booked[t] ? { time: t, status: 'booked', name: booked[t].name, phone: booked[t].phone }
-          : { time: t, status: isBlocked(me, date, t) ? 'closed' : 'free' });
+        const slots = allSlots(me, date).map(t => { const x = bookingAt(me, date, t);
+          return x ? { time: t, status: 'booked', name: x.name, phone: x.phone } : { time: t, status: isBlocked(me, date, t) ? 'closed' : 'free' }; });
         return send(res, 200, { slots });
       }
       if (p === '/api/admin/block' && req.method === 'POST') {
         const d = await body(req);
         if (!validDate(d.date) || !allSlots(me, d.date).includes(d.time)) return send(res, 400, { error: 'Taj termin nije u radnom vremenu.' });
         if (d.off) {
-          if (db.bookings.some(b => b.barberId === me.id && b.date === d.date && b.time === d.time)) return send(res, 409, { error: 'Termin je već zakazan. Prvo ga otkaži.' });
-          if (!isBlocked(me, d.date, d.time)) me.blocked.push({ date: d.date, time: d.time });
-        } else me.blocked = me.blocked.filter(x => !(x.date === d.date && x.time === d.time));
+          if (bookingAt(me, d.date, d.time)) return send(res, 409, { error: 'Termin je već zakazan. Prvo ga otkaži.' });
+          if (!isBlocked(me, d.date, d.time)) me.blocked.push({ date: d.date, time: d.time, dur: slotLen(me) });
+        } else me.blocked = me.blocked.filter(x => !(x.date === d.date && overlaps(d.time, slotLen(me), x.time, x.dur || SLOT_MIN)));
         await save(); return send(res, 200, { ok: true });
       }
       return send(res, 404, { error: 'Not found' });
     }
 
     // ---- static ----
-    let f = p === '/' ? '/index.html' : p === '/admin' ? '/admin.html' : p === '/cancel' ? '/cancel.html' : p;
+    let f = p === '/' ? '/index.html' : p === '/admin' ? '/admin.html' : p === '/cancel' ? '/cancel.html' : p === '/privacy' ? '/privacy.html' : p;
     const file = path.join(__dirname, 'public', path.normalize(f));
     if (!file.startsWith(path.join(__dirname, 'public')) || !fs.existsSync(file)) { res.writeHead(404); return res.end('Not found'); }
     res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream' });
